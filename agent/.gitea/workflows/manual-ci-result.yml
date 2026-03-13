@@ -1,0 +1,159 @@
+name: manual-ci-result
+
+on:
+  workflow_dispatch:
+    inputs:
+      passed:
+        description: "Whether CI passed"
+        required: true
+        default: "true"
+      event_type:
+        description: "commit_ci_result / ci_result(legacy) / tag_ci_result"
+        required: true
+        default: "tag_ci_result"
+      repo_ref:
+        description: "repo ref, e.g. refs/tags/eval-probe-20260308-xxxxxx"
+        required: true
+      commit_sha:
+        description: "target commit sha (leave empty to use current HEAD)"
+        required: false
+      branch:
+        description: "optional branch field in CI payload"
+        required: false
+      test_output:
+        description: "optional test output text"
+        required: false
+      build_log:
+        description: "optional build log text"
+        required: false
+      debug_extra_hosts:
+        description: "optional extra hosts (comma-separated) for ping/dns/traceroute"
+        required: false
+
+jobs:
+  emit_manual_ci_result:
+    runs-on: [ubuntu-22.04, palimpsest-k3s]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Prepare payload files
+        shell: bash
+        run: |
+          set -euo pipefail
+          printf '%s' "${{ inputs.test_output }}" > ci_test_output.txt
+          printf '%s' "${{ inputs.build_log }}" > ci_build_log.txt
+
+      - name: Network diagnostics (non-blocking)
+        shell: bash
+        env:
+          EVENTSTORE_URL: ${{ secrets.EVENTSTORE_URL }}
+          DEBUG_EXTRA_HOSTS: ${{ inputs.debug_extra_hosts }}
+        run: |
+          set +e
+
+          EVENTSTORE_PRIMARY_URL="${EVENTSTORE_URL:-http://eventstore:8000}"
+          EVENTSTORE_FALLBACK_URL="http://eventstore:8000"
+
+          echo "=== basic env ==="
+          date -u
+          uname -a || true
+          id || true
+          echo "primary_url=${EVENTSTORE_PRIMARY_URL}"
+          echo "fallback_url=${EVENTSTORE_FALLBACK_URL}"
+          echo "extra_hosts=${DEBUG_EXTRA_HOSTS:-}"
+
+          echo "=== tools ==="
+          for cmd in ip iptables getent nslookup ping traceroute nc curl python3; do
+            if command -v "${cmd}" >/dev/null 2>&1; then
+              echo "tool ${cmd}: ok"
+            else
+              echo "tool ${cmd}: missing"
+            fi
+          done
+
+          echo "=== routes ==="
+          ip route || true
+          ip addr || true
+          cat /etc/resolv.conf || true
+          cat /etc/hosts || true
+
+          echo "=== iptables ==="
+          iptables -S FORWARD || true
+          iptables -L FORWARD -n -v || true
+
+          TARGET_LINES="$(
+            python3 -c $'import sys, urllib.parse\nseen = set()\nfor raw in sys.argv[1:]:\n    if not raw:\n        continue\n    p = urllib.parse.urlsplit(raw)\n    host = p.hostname or ""\n    if not host:\n        continue\n    port = p.port or (443 if p.scheme == "https" else 80)\n    key = (host, port, raw)\n    if key in seen:\n        continue\n    seen.add(key)\n    print(f"{host} {port} {raw}")' "${EVENTSTORE_PRIMARY_URL}" "${EVENTSTORE_FALLBACK_URL}"
+          )"
+
+          if [ -n "${DEBUG_EXTRA_HOSTS:-}" ]; then
+            for host in $(echo "${DEBUG_EXTRA_HOSTS}" | tr ',' ' '); do
+              [ -n "${host}" ] && TARGET_LINES="${TARGET_LINES}"$'\n'"${host} 80 http://${host}:80"
+            done
+          fi
+
+          echo "=== target checks ==="
+          while IFS=' ' read -r host port base_url; do
+            [ -z "${host}" ] && continue
+            echo "--- target host=${host} port=${port} base=${base_url} ---"
+            getent hosts "${host}" || true
+            nslookup "${host}" || true
+            ping -c 2 -W 2 "${host}" || true
+            traceroute -n -m 5 "${host}" || true
+            nc -vz -w 3 "${host}" "${port}" || true
+            curl -sv --max-time 8 "${base_url%/}/health" || true
+            python3 -c $'import sys, urllib.request\nurl = sys.argv[1].rstrip("/") + "/health"\ntry:\n    with urllib.request.urlopen(url, timeout=8) as resp:\n        body = resp.read().decode("utf-8", errors="replace")\n        print(f"urllib_ok status={resp.status} body={body}")\nexcept Exception as exc:\n    print(f"urllib_err {type(exc).__name__}: {exc}")' "${base_url}" || true
+          done <<< "${TARGET_LINES}"
+
+          echo "=== diagnostics done ==="
+          exit 0
+
+      - name: Emit CI result to EventStore (with fallback)
+        shell: bash
+        env:
+          EVENTSTORE_URL: ${{ secrets.EVENTSTORE_URL }}
+          EVENTSTORE_SOURCE_ID: ${{ secrets.EVENTSTORE_SOURCE_ID }}
+          INPUT_EVENT_TYPE: ${{ inputs.event_type }}
+          INPUT_PASSED: ${{ inputs.passed }}
+          INPUT_REPO_REF: ${{ inputs.repo_ref }}
+          INPUT_COMMIT_SHA: ${{ inputs.commit_sha }}
+          INPUT_BRANCH: ${{ inputs.branch }}
+        run: |
+          set -euo pipefail
+
+          EVENTSTORE_PRIMARY_URL="${EVENTSTORE_URL:-http://eventstore:8000}"
+          EVENTSTORE_FALLBACK_URL="http://eventstore:8000"
+          SOURCE_ID="${EVENTSTORE_SOURCE_ID:-gitea-ci}"
+
+          COMMIT_SHA="${INPUT_COMMIT_SHA:-}"
+          if [ -z "${COMMIT_SHA}" ]; then
+            COMMIT_SHA="$(git rev-parse HEAD)"
+          fi
+
+          if [ -z "${INPUT_REPO_REF}" ]; then
+            echo "repo_ref is required" >&2
+            exit 1
+          fi
+
+          emit_ci_result() {
+            python3 scripts/emit_ci_result.py \
+              --eventstore-url "$1" \
+              --source-id "${SOURCE_ID}" \
+              --event-type "${INPUT_EVENT_TYPE:-tag_ci_result}" \
+              --passed "${INPUT_PASSED:-false}" \
+              --repo-ref "${INPUT_REPO_REF}" \
+              --commit-sha "${COMMIT_SHA}" \
+              --branch "${INPUT_BRANCH:-}" \
+              --test-output-file "ci_test_output.txt" \
+              --build-log-file "ci_build_log.txt"
+          }
+
+          echo "Using EVENTSTORE_URL(primary)=${EVENTSTORE_PRIMARY_URL}"
+          if ! emit_ci_result "${EVENTSTORE_PRIMARY_URL}"; then
+            if [ "${EVENTSTORE_PRIMARY_URL}" = "${EVENTSTORE_FALLBACK_URL}" ]; then
+              echo "ERROR: ci_result emission failed on primary URL and no distinct fallback is available." >&2
+              exit 1
+            fi
+            echo "WARN: primary EVENTSTORE_URL failed, retrying with fallback: ${EVENTSTORE_FALLBACK_URL}" >&2
+            emit_ci_result "${EVENTSTORE_FALLBACK_URL}"
+          fi

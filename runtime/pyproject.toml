@@ -1,0 +1,18 @@
+[project]
+name = "palimpsest-runtime"
+version = "0.1.0"
+description = "Thin git-based launcher runtime for Palimpsest"
+requires-python = ">=3.12"
+dependencies = []
+
+[project.scripts]
+palimpsest-runtime = "palimpsest_runtime.cli:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/palimpsest_runtime"]
+  [tool.uv.workspace]
+  members = [".."]
